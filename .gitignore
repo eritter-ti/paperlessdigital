@@ -1,0 +1,28 @@
+# Ambientes e Dependências
+__pycache__/
+*.py[cod]
+*$py.class
+venv/
+.env
+.env_old
+
+# Certificados, Chaves e Senhas (Altamente Sensível)
+certs/
+*.crt
+*.pfx
+*.p12
+
+# Backups e Pastas de Dados Docker / Caches
+data/
+pgdata/
+redisdata/
+scratch/
+export/
+cert-manager/data/
+backup-*
+cert-manager.bkp-*
+certs.bkp-*
+
+# Sistema operativo
+.DS_Store
+Thumbs.db

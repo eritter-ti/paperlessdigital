@@ -1,0 +1,34 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8">
+  <title>Configuração de MFA - Cert-Manager</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #f0f2f5; display: flex; justify-content: center; align-items: center; min-height: 100vh; margin: 0; }
+    .card { background: #fff; padding: 32px; border-radius: 8px; box-shadow: 0 4px 12px rgba(0,0,0,0.1); width: 100%; max-width: 420px; text-align: center; }
+    h2 { color: #2F4155; margin-top: 0; }
+    .btn { background: #3F9B6E; color: #fff; border: none; padding: 12px; width: 100%; border-radius: 6px; font-weight: bold; cursor: pointer; font-size: 15px; }
+    .btn:hover { background: #337e58; }
+    input { width: 100%; padding: 10px; margin: 10px 0; border: 1px solid #ccc; border-radius: 6px; box-sizing: border-box; }
+    .flash { color: #d9534f; margin-bottom: 15px; font-size: 14px; }
+    .qr { margin: 15px 0; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h2>Primeiro Acesso - Ativar MFA</h2>
+    <p style="font-size: 14px; color: #666;">Escaneie o código QR no seu aplicativo autenticador (Google Authenticator, Authy):</p>
+    {% for msg in get_flashed_messages() %}
+      <div class="flash">{{ msg }}</div>
+    {% endfor %}
+    <div class="qr">
+      <img src="data:image/png;base64,{{ qr_b64 }}" width="180" alt="QR Code MFA">
+    </div>
+    <form method="POST">
+      <input type="password" name="password" placeholder="Defina a Senha de Acesso" required>
+      <input type="text" name="otp" placeholder="Código de 6 dígitos gerado no app" autocomplete="off" required>
+      <button type="submit" class="btn">Salvar e Ativar Proteção</button>
+    </form>
+  </div>
+</body>
+</html>

@@ -1,0 +1,163 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8">
+  <title>Painel do Certificado ICP-Brasil</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #f0f2f5; margin: 0; padding: 20px; }
+    .container { max-width: 720px; margin: 40px auto; background: #fff; border-radius: 8px; box-shadow: 0 4px 12px rgba(0,0,0,0.1); overflow: hidden; }
+    .header { background: #2F4155; color: #fff; padding: 20px; display: flex; justify-content: space-between; align-items: center; }
+    .content { padding: 25px; }
+    .btn { background: #3F9B6E; color: #fff; border: none; padding: 10px 18px; border-radius: 6px; font-weight: bold; cursor: pointer; }
+    .btn:hover { background: #337e58; }
+    .status-box { padding: 15px; border-radius: 6px; margin-bottom: 25px; }
+    .status-ok { background: #e8f5e9; border: 1px solid #c8e6c9; color: #2e7d32; }
+    .status-warn { background: #fff3e0; border: 1px solid #ffe0b2; color: #e65100; }
+    .status-none { background: #ffebee; border: 1px solid #ffcdd2; color: #c62828; }
+    input[type="text"], input[type="password"], input[type="file"] { width: 100%; padding: 10px; margin: 8px 0 16px 0; border: 1px solid #ccc; border-radius: 6px; box-sizing: border-box; }
+    .flash { padding: 10px; border-radius: 6px; margin-bottom: 15px; background: #e3f2fd; color: #0d47a1; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div class="header">
+      <h3 style="margin: 0;">Gestão de Certificado Digital A1 (ICP-Brasil)</h3>
+      <a href="{{ url_for('logout') }}" style="color: #fff; text-decoration: none; font-size: 14px;">Sair</a>
+    </div>
+    <div class="content">
+      {% for msg in get_flashed_messages() %}
+        <div class="flash">{{ msg }}</div>
+      {% endfor %}
+
+      <h4>Status do Certificado Atual</h4>
+      {% if cert and cert.get('is_valid') %}
+        <div class="status-box status-ok">
+          <strong>Certificado Ativo:</strong> {{ cert.subject }}<br>
+          <strong>Válido até:</strong> {{ cert.valid_to }} (Restam {{ cert.days_left }} dias)<br>
+          <strong>Emissor:</strong> {{ cert.issuer }}
+        </div>
+      {% elif cert and not cert.get('is_valid') and not cert.get('error') %}
+        <div class="status-box status-warn">
+          <strong>Atenção:</strong> O certificado expirou em {{ cert.valid_to }}. É necessário atualizar!
+        </div>
+      {% else %}
+        <div class="status-box status-none">
+          <strong>Nenhum certificado A1 válido instalado.</strong> O sistema de assinatura automática está inativo.
+        </div>
+      {% endif %}
+
+      <hr style="border: 0; border-top: 1px solid #eee; margin: 25px 0;">
+
+      <h4>Identidade Autorizada do Certificado</h4>
+      <p>Configure o tipo e o documento que o certificado deve apresentar.</p>
+      <form method="POST" action="{{ url_for('save_cert_identity') }}">
+        <label>Tipo de certificado:</label>
+        <select name="tipo" required>
+          <option value="CPF" {% if identity_config.tipo == "CPF" %}selected{% endif %}>e-CPF</option>
+          <option value="CNPJ" {% if identity_config.tipo == "CNPJ" %}selected{% endif %}>e-CNPJ</option>
+        </select>
+        <label>CPF ou CNPJ (somente números):</label>
+        <input type="text" name="documento" value="{{ identity_config.documento }}" inputmode="numeric" required>
+        <button type="submit" class="btn">Salvar identidade esperada</button>
+      </form>
+      <hr style="border: 0; border-top: 1px solid #eee; margin: 25px 0;">
+      <h4>Atualizar Certificado (.pfx / .p12)</h4>
+      <form method="POST" action="{{ url_for('upload_cert') }}" enctype="multipart/form-data">
+        <label style="font-weight: bold; color: #2F4155;">Arquivo do Certificado A1:</label>
+        <input type="file" name="cert" accept=".pfx,.p12" required>
+
+        <label style="font-weight: bold; color: #2F4155;">Senha do Certificado:</label>
+        <input type="password" name="cert_password" required>
+
+        <button type="submit" class="btn">Armazenar certificado pendente</button>
+      </form>
+
+      <form method="POST" action="{{ url_for('test_pending_cert') }}"
+            style="margin-top: 12px;">
+        <button type="submit" class="btn">Testar certificado pendente</button>
+      </form>
+
+      <form method="POST" action="{{ url_for('activate_pending_cert') }}"
+            style="margin-top: 12px;"
+            onsubmit="return confirm('Ativar o certificado pendente para assinatura automática?');">
+        <button type="submit" class="btn">Ativar certificado aprovado</button>
+      </form>
+
+      <p>
+        O certificado pendente não é usado para assinar documentos.
+        A ativação repete as verificações de validade, identidade e cadeia ICP-Brasil.
+      </p>
+
+      <hr style="border: 0; border-top: 1px solid #eee; margin: 30px 0;">
+
+      <h4>Documentos Assinados Digitalmente</h4>
+      <p>Consulte e baixe os documentos PDF assinados automaticamente pelo Paperless-ngx.</p>
+
+      {% if erro_assinados %}
+        <div class="status-box status-warn">{{ erro_assinados }}</div>
+      {% endif %}
+
+      <form method="GET" action="{{ url_for('listar_assinados') }}">
+        <label for="q" style="font-weight: bold; color: #2F4155;">Buscar por nome do arquivo:</label>
+        <input
+          type="text"
+          id="q"
+          name="q"
+          value="{{ termo_busca|default('') }}"
+          placeholder="Digite parte do nome do PDF"
+        >
+        <button type="submit" class="btn">Buscar</button>
+        <a href="{{ url_for('listar_assinados') }}"
+           style="margin-left: 10px; color: #2F4155;">Limpar busca</a>
+      </form>
+
+      <p><strong>Documentos encontrados:</strong> {{ arquivos_assinados|default([])|length }}</p>
+
+      {% if arquivos_assinados %}
+        <div style="overflow-x: auto;">
+          <table style="width: 100%; border-collapse: collapse; margin-top: 15px;">
+            <thead>
+              <tr style="background: #f0f2f5; text-align: left;">
+                <th style="padding: 12px; border-bottom: 1px solid #ddd;">Arquivo</th>
+                <th style="padding: 12px; border-bottom: 1px solid #ddd;">Última alteração</th>
+                <th style="padding: 12px; border-bottom: 1px solid #ddd;">Tamanho</th>
+                <th style="padding: 12px; border-bottom: 1px solid #ddd;">Ação</th>
+              </tr>
+            </thead>
+            <tbody>
+              {% for arquivo in arquivos_assinados %}
+                <tr>
+                  <td style="padding: 12px; border-bottom: 1px solid #eee; overflow-wrap: anywhere;">
+                    {{ arquivo.nome }}
+                  </td>
+                  <td style="padding: 12px; border-bottom: 1px solid #eee; white-space: nowrap;">
+                    {{ arquivo.modificado }}
+                  </td>
+                  <td style="padding: 12px; border-bottom: 1px solid #eee; white-space: nowrap;">
+                    {{ "%.2f"|format(arquivo.tamanho / 1048576) }} MB
+                  </td>
+                  <td style="padding: 12px; border-bottom: 1px solid #eee;">
+                    <a class="btn"
+                       style="display: inline-block; text-decoration: none; white-space: nowrap;"
+                       href="{{ url_for('baixar_assinado', nome=arquivo.nome) }}">
+                      Baixar PDF
+                    </a>
+                  </td>
+                </tr>
+              {% endfor %}
+            </tbody>
+          </table>
+        </div>
+      {% else %}
+        <div class="status-box status-warn">
+          {% if termo_busca %}
+            Nenhum PDF encontrado para "{{ termo_busca }}".
+          {% else %}
+            Nenhum PDF assinado foi encontrado na pasta de documentos assinados.
+          {% endif %}
+        </div>
+      {% endif %}
+    </div>
+  </div>
+</body>
+</html>

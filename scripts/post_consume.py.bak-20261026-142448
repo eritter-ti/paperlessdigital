@@ -1,0 +1,136 @@
+#!/usr/bin/env python3
+import os
+import sys
+import shutil
+import tempfile
+from pathlib import Path
+
+from pyhanko.pdf_utils.incremental_writer import IncrementalPdfFileWriter
+from pyhanko.pdf_utils.reader import PdfFileReader
+from pyhanko.sign import signers, fields
+
+DOCUMENT_ID = os.environ.get("DOCUMENT_ID", "000")
+CERT_PATH = "/usr/src/paperless/certs/certificado.pfx"
+PASS_PATH = "/usr/src/paperless/certs/senha.txt"
+OUTPUT_DIR = Path("/usr/src/paperless/assinados")
+
+
+def resolve_source_path():
+    archive = os.environ.get("DOCUMENT_ARCHIVE_PATH")
+    source = os.environ.get("DOCUMENT_SOURCE_PATH")
+
+    if archive and archive.strip().lower() not in ("none", "null"):
+        return archive
+
+    return source
+
+
+def check_existing_signatures(file_path):
+    try:
+        with open(file_path, "rb") as inf:
+            reader = PdfFileReader(inf)
+            return any(
+                sig_obj is not None
+                for _, _, sig_obj in fields.enumerate_sig_fields(reader)
+            )
+    except Exception as exc:
+        print(
+            f"[ASSINATURA] Não foi possível verificar assinaturas existentes: {exc}",
+            flush=True,
+        )
+        return False
+
+
+def sign_pdf(file_path, pfx_path, passphrase, output_path):
+    signer = signers.SimpleSigner.load_pkcs12(
+        pfx_file=pfx_path,
+        passphrase=passphrase.encode("utf-8"),
+    )
+
+    if signer is None:
+        raise RuntimeError(
+            "Não foi possível carregar o certificado PFX. "
+            "Verifique o certificado e a senha."
+        )
+
+    with open(file_path, "rb") as inf:
+        writer = IncrementalPdfFileWriter(inf)
+        metadata = signers.PdfSignatureMetadata(
+            field_name=f"Assinatura_ICP_{DOCUMENT_ID}",
+            reason="Documento arquivado no GED",
+            location="Servidor GED",
+        )
+
+        with open(output_path, "wb") as outf:
+            signers.sign_pdf(
+                writer,
+                signature_meta=metadata,
+                signer=signer,
+                output=outf,
+            )
+
+
+def main():
+    source_path = resolve_source_path()
+
+    if not source_path or not os.path.isfile(source_path):
+        print(
+            f"[ASSINATURA] PDF de origem não encontrado: {source_path!r}",
+            flush=True,
+        )
+        return
+
+    if not os.path.isfile(CERT_PATH) or not os.path.isfile(PASS_PATH):
+        print("[ASSINATURA] Certificado ou arquivo de senha ausente.", flush=True)
+        return
+
+    if check_existing_signatures(source_path):
+        print(
+            f"[ASSINATURA] Documento {DOCUMENT_ID} já possui assinatura detectável.",
+            flush=True,
+        )
+        return
+
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    output_path = OUTPUT_DIR / f"documento_{DOCUMENT_ID}_assinado.pdf"
+
+    if output_path.exists():
+        print(
+            f"[ASSINATURA] Saída já existe; não será sobrescrita: {output_path}",
+            flush=True,
+        )
+        return
+
+    with open(PASS_PATH, "r", encoding="utf-8") as pf:
+        passphrase = pf.read().strip()
+
+    temp_fd, temp_path = tempfile.mkstemp(
+        prefix=f".documento_{DOCUMENT_ID}_",
+        suffix=".pdf",
+        dir=str(OUTPUT_DIR),
+    )
+    os.close(temp_fd)
+
+    try:
+        sign_pdf(source_path, CERT_PATH, passphrase, temp_path)
+
+        # Publica a saída apenas após a assinatura terminar.
+        os.replace(temp_path, output_path)
+
+        print(
+            f"[ASSINATURA] PDF assinado gerado: {output_path}",
+            flush=True,
+        )
+    except Exception as exc:
+        print(
+            f"[ASSINATURA] Falha ao assinar documento {DOCUMENT_ID}: {exc}",
+            flush=True,
+        )
+        raise
+    finally:
+        if os.path.exists(temp_path):
+            os.remove(temp_path)
+
+
+if __name__ == "__main__":
+    main()

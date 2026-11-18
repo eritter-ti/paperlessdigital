@@ -1,0 +1,199 @@
+#!/usr/bin/env python3
+import os
+import sys
+import subprocess
+import tempfile
+from pathlib import Path
+
+from pyhanko.pdf_utils.incremental_writer import IncrementalPdfFileWriter
+from pyhanko.pdf_utils.reader import PdfFileReader
+from pyhanko.sign import signers, fields
+
+DOCUMENT_ID = os.environ.get("DOCUMENT_ID", "")
+CERT_PATH = "/usr/src/paperless/certs/certificado.pfx"
+PASS_PATH = "/usr/src/paperless/certs/senha.txt"
+OUTPUT_DIR = Path("/usr/src/paperless/assinados")
+MANAGE_PY = "/usr/src/paperless/src/manage.py"
+
+STATUS_TAGS = [
+    "Assinado digitalmente",
+    "Já assinado",
+    "Erro na assinatura",
+]
+
+
+def apply_tag(tag_name):
+    """Atualiza as tags do documento no Paperless usando o Django."""
+    env = os.environ.copy()
+    env["SIGNING_DOCUMENT_ID"] = DOCUMENT_ID
+    env["SIGNING_TAG_NAME"] = tag_name
+
+    code = """
+import os
+from documents.models import Document, Tag
+
+doc_id = int(os.environ["SIGNING_DOCUMENT_ID"])
+tag_name = os.environ["SIGNING_TAG_NAME"]
+
+doc = Document._base_manager.get(pk=doc_id)
+
+# Remove somente as tags de status desta rotina.
+old_tags = Tag.objects.filter(name__in=[
+    "Assinado digitalmente",
+    "Já assinado",
+    "Erro na assinatura",
+])
+doc.tags.remove(*old_tags)
+
+tag, _ = Tag.objects.get_or_create(name=tag_name)
+doc.tags.add(tag)
+
+print(f"[ASSINATURA] Documento {doc_id}: tag '{tag_name}' aplicada.")
+"""
+
+    result = subprocess.run(
+        [sys.executable, "-B", MANAGE_PY, "shell", "-c", code],
+        env=env,
+        text=True,
+        capture_output=True,
+    )
+
+    if result.stdout:
+        print(result.stdout.strip(), flush=True)
+
+    if result.returncode != 0:
+        raise RuntimeError(
+            f"Não foi possível aplicar a tag '{tag_name}': "
+            f"{result.stderr.strip()}"
+        )
+
+
+def resolve_source_path():
+    archive = os.environ.get("DOCUMENT_ARCHIVE_PATH", "")
+    source = os.environ.get("DOCUMENT_SOURCE_PATH", "")
+
+    if archive.strip().lower() not in ("", "none", "null"):
+        if os.path.isfile(archive):
+            return archive
+
+    if source.strip().lower() not in ("", "none", "null"):
+        if os.path.isfile(source):
+            return source
+
+    raise FileNotFoundError(
+        f"Arquivo de origem não encontrado. "
+        f"Archive={archive!r}, source={source!r}"
+    )
+
+
+def check_existing_signatures(file_path):
+    # Erros de leitura devem interromper o processo, nunca ser
+    # interpretados como ausência de assinatura.
+    with open(file_path, "rb") as inf:
+        reader = PdfFileReader(inf)
+        return any(
+            sig_obj is not None
+            for _, _, sig_obj in fields.enumerate_sig_fields(reader)
+        )
+
+
+def sign_pdf(file_path, passphrase, output_path):
+    signer = signers.SimpleSigner.load_pkcs12(
+        pfx_file=CERT_PATH,
+        passphrase=passphrase.encode("utf-8"),
+    )
+
+    if signer is None:
+        raise RuntimeError(
+            "Não foi possível carregar o certificado PFX. "
+            "Verifique o certificado e a senha."
+        )
+
+    with open(file_path, "rb") as inf:
+        writer = IncrementalPdfFileWriter(inf)
+        metadata = signers.PdfSignatureMetadata(
+            field_name=f"Assinatura_ICP_{DOCUMENT_ID}",
+            reason="Documento arquivado no GED",
+            location="Servidor GED",
+        )
+
+        with open(output_path, "wb") as outf:
+            signers.sign_pdf(
+                writer,
+                signature_meta=metadata,
+                signer=signer,
+                output=outf,
+            )
+
+
+def main():
+    if not DOCUMENT_ID.isdigit():
+        raise RuntimeError("DOCUMENT_ID ausente ou inválido.")
+
+    try:
+        source_path = resolve_source_path()
+
+        if not os.path.isfile(CERT_PATH):
+            raise FileNotFoundError("Certificado PFX não encontrado.")
+
+        if not os.path.isfile(PASS_PATH):
+            raise FileNotFoundError("Arquivo de senha não encontrado.")
+
+        if check_existing_signatures(source_path):
+            print(
+                f"[ASSINATURA] Documento {DOCUMENT_ID} já possui "
+                "assinatura detectável.",
+                flush=True,
+            )
+            apply_tag("Já assinado")
+            return
+
+        OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+        output_path = OUTPUT_DIR / f"documento_{DOCUMENT_ID}_assinado.pdf"
+
+        if output_path.exists():
+            raise FileExistsError(
+                f"A saída já existe; não será sobrescrita: {output_path}"
+            )
+
+        with open(PASS_PATH, "r", encoding="utf-8") as pf:
+            passphrase = pf.read().strip()
+
+        fd, temp_path = tempfile.mkstemp(
+            prefix=f".documento_{DOCUMENT_ID}_",
+            suffix=".pdf",
+            dir=str(OUTPUT_DIR),
+        )
+        os.close(fd)
+
+        try:
+            sign_pdf(source_path, passphrase, temp_path)
+            os.replace(temp_path, output_path)
+        finally:
+            if os.path.exists(temp_path):
+                os.remove(temp_path)
+
+        print(
+            f"[ASSINATURA] PDF assinado gerado: {output_path}",
+            flush=True,
+        )
+        apply_tag("Assinado digitalmente")
+
+    except Exception as exc:
+        print(
+            f"[ASSINATURA] Falha no documento {DOCUMENT_ID}: {exc}",
+            flush=True,
+        )
+        try:
+            apply_tag("Erro na assinatura")
+        except Exception as tag_exc:
+            print(
+                f"[ASSINATURA] Também não foi possível aplicar "
+                f"a tag de erro: {tag_exc}",
+                flush=True,
+            )
+        raise
+
+
+if __name__ == "__main__":
+    main()

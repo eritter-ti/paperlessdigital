@@ -1,0 +1,635 @@
+import os
+import io
+import json
+import base64
+import re
+import subprocess
+import tempfile
+from datetime import datetime, timezone
+from flask import Flask, render_template, request, redirect, url_for, session, flash, send_file
+import pyotp
+import qrcode
+from cryptography.hazmat.primitives.serialization import pkcs12
+from cryptography import x509
+
+app = Flask(__name__)
+
+CERTS_DIR = '/certs'
+DATA_DIR = '/data'
+CONFIG_FILE = os.path.join(DATA_DIR, 'auth_config.json')
+SECRET_FILE = os.path.join(DATA_DIR, 'secret.key')
+EXPECTED_CERT_TYPE = os.environ.get(
+    "EXPECTED_CERT_TYPE", "CNPJ"
+).strip().upper()
+
+EXPECTED_CERT_CPF = re.sub(
+    r"\D", "", os.environ.get("EXPECTED_CERT_CPF", "")
+)
+
+EXPECTED_CERT_CNPJ = re.sub(
+    r"\D", "", os.environ.get("EXPECTED_CERT_CNPJ", "")
+)
+
+CA_DIR = os.path.join(CERTS_DIR, "ca")
+ROOT_CA = os.path.join(CA_DIR, "ICP-Brasilv5.crt")
+#INTERMEDIATE_CAS = [
+    #os.path.join(CA_DIR, "AC_SAFEWEB_RFB_v5.crt"),
+    #os.path.join(CA_DIR, "AC_Secretaria_RFB_v4.crt"),
+INTERMEDIATE_CAS = [
+    os.path.join(CA_DIR, "AC_Certisign_RFB_G5.crt"),
+    os.path.join(CA_DIR, "AC_Secretaria_RFB_v4.crt"),
+]
+
+
+def validar_identidade_certificado(cert):
+    """Confere a identidade esperada do titular do certificado."""
+
+    if EXPECTED_CERT_TYPE == "CPF":
+        documento = EXPECTED_CERT_CPF
+        tamanho = 11
+        nome_documento = "CPF"
+    elif EXPECTED_CERT_TYPE == "CNPJ":
+        documento = EXPECTED_CERT_CNPJ
+        tamanho = 14
+        nome_documento = "CNPJ"
+    else:
+        raise ValueError("Tipo de certificado autorizado inválido.")
+
+    if not documento or len(documento) != tamanho:
+        raise ValueError(
+            f"{nome_documento} autorizado não configurado corretamente."
+        )
+
+    valores = []
+
+    for oid in (
+        x509.oid.NameOID.COMMON_NAME,
+        x509.oid.NameOID.SERIAL_NUMBER,
+    ):
+        valores.extend(
+            attr.value
+            for attr in cert.subject.get_attributes_for_oid(oid)
+        )
+
+    padrao = rf"(?<!\d)\d{{{tamanho}}}(?!\d)"
+    candidatos = set()
+
+    for valor in valores:
+        candidatos.update(re.findall(padrao, valor))
+
+    if documento not in candidatos:
+        raise ValueError(
+            f"O {nome_documento} do titular não corresponde "
+            f"ao {nome_documento} autorizado."
+        )
+
+
+def validar_cadeia_certificado(cert):
+    """Verifica a cadeia usando as CAs configuradas e informa o emissor."""
+
+    if not os.path.isfile(ROOT_CA):
+        raise ValueError("Certificado raiz ICP-Brasil não encontrado.")
+
+    for ca in INTERMEDIATE_CAS:
+        if not os.path.isfile(ca):
+            raise ValueError(
+                "Certificado intermediário não encontrado: "
+                + os.path.basename(ca)
+            )
+
+    with tempfile.TemporaryDirectory() as temp_dir:
+        leaf_path = os.path.join(temp_dir, "titular.pem")
+        intermediates_path = os.path.join(temp_dir, "intermediarias.pem")
+
+        with open(leaf_path, "wb") as f:
+            f.write(cert.public_bytes(
+                __import__("cryptography").hazmat.primitives.serialization.Encoding.PEM
+            ))
+
+        with open(intermediates_path, "wb") as bundle:
+            for ca in INTERMEDIATE_CAS:
+                with open(ca, "rb") as f:
+                    bundle.write(f.read())
+                    bundle.write(b"\n")
+
+        resultado = subprocess.run(
+            [
+                "openssl", "verify",
+                "-verbose",
+                "-show_chain",
+                "-CAfile", ROOT_CA,
+                "-untrusted", intermediates_path,
+                "-purpose", "any",
+                leaf_path,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+
+        if resultado.returncode != 0:
+            app.logger.error(
+                "Falha na cadeia ICP-Brasil. Subject=%s; "
+                "Issuer esperado=%s; OpenSSL=%s",
+                cert.subject.rfc4514_string(),
+                cert.issuer.rfc4514_string(),
+                (resultado.stderr or resultado.stdout).strip(),
+            )
+            raise ValueError(
+                "Falha na validação da cadeia de certificação."
+            )
+
+# Garante que todos os workers compartilhem exatamente a mesma secret_key
+os.makedirs(DATA_DIR, exist_ok=True)
+if not os.path.exists(SECRET_FILE):
+    with open(SECRET_FILE, 'wb') as f:
+        f.write(os.urandom(32))
+with open(SECRET_FILE, 'rb') as f:
+    app.secret_key = f.read()
+
+def load_auth_config():
+    if os.path.exists(CONFIG_FILE):
+        with open(CONFIG_FILE, 'r') as f:
+            return json.load(f)
+    return None
+
+def save_auth_config(config):
+    with open(CONFIG_FILE, 'w') as f:
+        json.dump(config, f)
+
+def get_current_cert_info():
+    cert_path = os.path.join(CERTS_DIR, 'certificado.pfx')
+    pass_path = os.path.join(CERTS_DIR, 'senha.txt')
+    if not os.path.exists(cert_path) or not os.path.exists(pass_path):
+        return None
+    try:
+        with open(pass_path, 'r') as f:
+            password = f.read().strip().encode()
+        with open(cert_path, 'rb') as f:
+            pfx_data = f.read()
+        pkey, cert, _ = pkcs12.load_key_and_certificates(pfx_data, password)
+        if not cert:
+            return None
+        
+        subject = cert.subject.rfc4514_string()
+        issuer = cert.issuer.rfc4514_string()
+        valid_to = cert.not_valid_after_utc
+        days_left = (valid_to - datetime.now(timezone.utc)).days
+        
+        return {
+            'subject': subject,
+            'issuer': issuer,
+            'valid_to': valid_to.strftime('%d/%m/%Y %H:%M:%S UTC'),
+            'days_left': days_left,
+            'is_valid': days_left > 0
+        }
+    except Exception as e:
+        return {'error': str(e)}
+
+@app.route('/')
+def index():
+    if not session.get('authenticated'):
+        return redirect(url_for('login'))
+    cert_info = get_current_cert_info()
+    return render_template('dashboard.html', cert=cert_info)
+
+@app.route('/setup-mfa', methods=['GET', 'POST'])
+def setup_mfa():
+    config = load_auth_config()
+    if config and config.get('mfa_configured'):
+        return redirect(url_for('login'))
+
+    if request.method == 'GET':
+        secret = pyotp.random_base32()
+        session['temp_secret'] = secret
+        totp_uri = pyotp.totp.TOTP(secret).provisioning_uri(
+            name="admin-ged",
+            issuer_name="Paperless ICP-Brasil"
+        )
+        img = qrcode.make(totp_uri)
+        buf = io.BytesIO()
+        img.save(buf, format='PNG')
+        qr_b64 = base64.b64encode(buf.getvalue()).decode('utf-8')
+        return render_template('setup_mfa.html', qr_b64=qr_b64, secret=secret)
+
+    admin_pass = request.form.get('password')
+    otp_code = request.form.get('otp', '').strip()
+    secret = session.get('temp_secret')
+
+    if not admin_pass or len(admin_pass) < 6:
+        flash("A senha deve ter no mínimo 6 caracteres.", "error")
+        return redirect(url_for('setup_mfa'))
+
+    if not secret:
+        flash("Sessão expirada. Tente novamente.", "error")
+        return redirect(url_for('setup_mfa'))
+
+    totp = pyotp.TOTP(secret)
+    # valid_window=1 tolera 30 segundos de divergência de relógio
+    if not totp.verify(otp_code, valid_window=1):
+        flash("Código de autenticação inválido. Verifique o relógio do celular e tente novamente.", "error")
+        return redirect(url_for('setup_mfa'))
+
+    save_auth_config({
+        'password': admin_pass,
+        'totp_secret': secret,
+        'mfa_configured': True
+    })
+    session.pop('temp_secret', None)
+    flash("MFA configurado com sucesso! Faça login.", "success")
+    return redirect(url_for('login'))
+
+@app.route('/login', methods=['GET', 'POST'])
+def login():
+    config = load_auth_config()
+    if not config or not config.get('mfa_configured'):
+        return redirect(url_for('setup_mfa'))
+
+    if request.method == 'POST':
+        password = request.form.get('password')
+        otp = request.form.get('otp', '').strip()
+
+        if password == config.get('password') and pyotp.TOTP(config.get('totp_secret')).verify(otp, valid_window=1):
+            session['authenticated'] = True
+            return redirect(url_for('index'))
+        flash("Credenciais ou token MFA inválidos.", "error")
+
+    return render_template('login.html')
+
+@app.route('/logout')
+def logout():
+    session.clear()
+    return redirect(url_for('login'))
+
+
+def salvar_arquivo_restrito(caminho, conteudo):
+    """Grava conteúdo sensível com permissão 600."""
+    fd, temporario = tempfile.mkstemp(dir=CERTS_DIR)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(conteudo)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temporario, caminho)
+    except Exception:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        try:
+            os.unlink(temporario)
+        except FileNotFoundError:
+            pass
+        raise
+
+
+def validar_pendente():
+    """Retorna o certificado pendente e os resultados das validações."""
+    pfx_path = os.path.join(CERTS_DIR, "certificado.pendente.pfx")
+    pass_path = os.path.join(CERTS_DIR, "senha.pendente.txt")
+
+    if not os.path.isfile(pfx_path) or not os.path.isfile(pass_path):
+        raise ValueError("Não há certificado pendente armazenado.")
+
+    with open(pass_path, "rb") as f:
+        password = f.read()
+    with open(pfx_path, "rb") as f:
+        pfx_data = f.read()
+
+    # A leitura do PKCS#12 é necessária para executar as demais verificações.
+    pkey, cert, _ = pkcs12.load_key_and_certificates(pfx_data, password)
+
+    if not pkey or not cert:
+        raise ValueError("O arquivo não contém chave privada e certificado.")
+
+    resultados = []
+
+    agora = datetime.now(timezone.utc)
+    if agora < cert.not_valid_before_utc:
+        resultados.append("REPROVADO: certificado ainda não está válido.")
+    elif agora >= cert.not_valid_after_utc:
+        resultados.append("REPROVADO: certificado expirado.")
+    else:
+        resultados.append("APROVADO: período de validade.")
+
+    try:
+        validar_identidade_certificado(cert)
+        resultados.append("APROVADO: identidade CPF/CNPJ autorizado.")
+    except Exception as exc:
+        resultados.append(f"REPROVADO: identidade: {exc}")
+
+    try:
+        validar_cadeia_certificado(cert)
+        resultados.append("APROVADO: cadeia ICP-Brasil.")
+    except Exception as exc:
+        resultados.append(f"REPROVADO: cadeia ICP-Brasil: {exc}")
+
+    aprovado = all(item.startswith("APROVADO:") for item in resultados)
+    return cert, resultados, aprovado, pfx_data, password
+
+
+@app.route('/upload-cert', methods=['POST'])
+def upload_cert():
+    if not session.get('authenticated'):
+        return redirect(url_for('login'))
+
+    cert_file = request.files.get('cert')
+    password = request.form.get('cert_password', '')
+
+    if not cert_file or not cert_file.filename.lower().endswith(('.pfx', '.p12')):
+        flash("Envie um arquivo válido nos formatos .pfx ou .p12.", "error")
+        return redirect(url_for('index'))
+
+    cert_bytes = cert_file.stream.read(10 * 1024 * 1024 + 1)
+    if not cert_bytes or len(cert_bytes) > 10 * 1024 * 1024:
+        flash("Arquivo vazio ou maior que o limite de 10 MB.", "error")
+        return redirect(url_for('index'))
+
+    try:
+        pkey, cert, _ = pkcs12.load_key_and_certificates(
+            cert_bytes, password.encode("utf-8")
+        )
+
+        if not pkey or not cert:
+            raise ValueError("O arquivo não contém chave privada e certificado.")
+
+        agora = datetime.now(timezone.utc)
+        inicio_validade = getattr(cert, "not_valid_before_utc", None)
+        fim_validade = getattr(cert, "not_valid_after_utc", None)
+
+        if inicio_validade is None:
+            inicio_validade = cert.not_valid_before.replace(tzinfo=timezone.utc)
+        if fim_validade is None:
+            fim_validade = cert.not_valid_after.replace(tzinfo=timezone.utc)
+
+        if agora < inicio_validade:
+            raise ValueError(
+                f"O certificado ainda não está válido. Início: {inicio_validade:%d/%m/%Y %H:%M UTC}."
+            )
+        if agora > fim_validade:
+            raise ValueError(
+                f"O certificado venceu em {fim_validade:%d/%m/%Y %H:%M UTC}."
+            )
+
+        os.makedirs(CERTS_DIR, exist_ok=True)
+        salvar_arquivo_restrito(
+            os.path.join(CERTS_DIR, "certificado.pendente.pfx"), cert_bytes
+        )
+        salvar_arquivo_restrito(
+            os.path.join(CERTS_DIR, "senha.pendente.txt"),
+            password.encode("utf-8")
+        )
+
+        flash(
+            f"Certificado e senha armazenados como pendentes. "
+            f"Validade até {fim_validade:%d/%m/%Y %H:%M UTC}. "
+            "A cadeia ICP-Brasil e a assinatura não foram testadas.",
+            "success"
+        )
+
+    except Exception as exc:
+        app.logger.warning("Falha ao validar ou armazenar certificado pendente: %s", exc)
+        flash(f"Certificado não armazenado: {exc}", "error")
+
+    return redirect(url_for('index'))
+
+@app.route('/test-pending-cert', methods=['POST'])
+def test_pending_cert():
+    if not session.get('authenticated'):
+        return redirect(url_for('login'))
+
+    try:
+        _, resultados, aprovado, _, _ = validar_pendente()
+        for resultado in resultados:
+            flash(resultado, "success" if resultado.startswith("APROVADO:") else "error")
+
+        if aprovado:
+            flash(
+                "Todas as verificações passaram. Você pode ativar o certificado.",
+                "success"
+            )
+        else:
+            flash(
+                "O certificado continua pendente e NÃO será usado para assinar documentos.",
+                "error"
+            )
+    except Exception as exc:
+        app.logger.warning("Não foi possível testar o certificado pendente: %s", exc)
+        flash(
+            "Não foi possível testar o certificado pendente. Confira a senha armazenada "
+            "e os logs da aplicação.",
+            "error"
+        )
+
+    return redirect(url_for('index'))
+
+
+@app.route('/activate-pending-cert', methods=['POST'])
+def activate_pending_cert():
+    if not session.get('authenticated'):
+        return redirect(url_for('login'))
+
+    temporarios = []
+    backups = {}
+    instalados = []
+    sucesso = False
+
+    try:
+        _, resultados, aprovado, pfx_data, password = validar_pendente()
+
+        if not aprovado:
+            for resultado in resultados:
+                flash(resultado, "error")
+            flash(
+                "Ativação bloqueada: todas as validações precisam ser aprovadas.",
+                "error"
+            )
+            return redirect(url_for('index'))
+
+        os.makedirs(CERTS_DIR, exist_ok=True)
+
+        arquivos = {
+            os.path.join(CERTS_DIR, "certificado.pfx"): pfx_data,
+            os.path.join(CERTS_DIR, "senha.txt"): password,
+        }
+
+        # Preparar os dois novos arquivos antes de modificar os ativos.
+        for destino, conteudo in arquivos.items():
+            fd, temporario = tempfile.mkstemp(
+                prefix=".cert-stage-", dir=CERTS_DIR
+            )
+            temporarios.append(temporario)
+
+            try:
+                os.fchmod(fd, 0o600)
+                with os.fdopen(fd, "wb") as f:
+                    f.write(conteudo)
+                    f.flush()
+                    os.fsync(f.fileno())
+            except Exception:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                raise
+
+        # Guardar os arquivos ativos anteriores em nomes exclusivos.
+        for destino in arquivos:
+            if os.path.exists(destino):
+                fd, backup = tempfile.mkstemp(
+                    prefix=".cert-backup-", dir=CERTS_DIR
+                )
+                os.close(fd)
+                os.unlink(backup)
+                backups[destino] = backup
+                os.replace(destino, backup)
+
+        try:
+            # Instalar ambos os arquivos.
+            for destino, conteudo in arquivos.items():
+                temporario = temporarios.pop(0)
+                os.replace(temporario, destino)
+                instalados.append(destino)
+
+            sucesso = True
+
+        except Exception:
+            # Remover qualquer arquivo novo que já tenha sido instalado.
+            for destino in reversed(instalados):
+                try:
+                    if os.path.exists(destino):
+                        os.unlink(destino)
+                except OSError:
+                    app.logger.exception(
+                        "Falha ao remover arquivo durante rollback."
+                    )
+
+            # Restaurar os arquivos anteriores.
+            for destino, backup in backups.items():
+                try:
+                    if os.path.exists(backup):
+                        os.replace(backup, destino)
+                except OSError:
+                    app.logger.exception(
+                        "FALHA CRÍTICA: não foi possível restaurar %s",
+                        destino
+                    )
+
+            raise
+
+        if sucesso:
+            # Os novos arquivos estão instalados; remover cópias antigas.
+            for backup in backups.values():
+                try:
+                    if os.path.exists(backup):
+                        os.unlink(backup)
+                except OSError:
+                    app.logger.exception(
+                        "Não foi possível remover backup temporário."
+                    )
+
+            flash(
+                "Certificado ativado após aprovação de validade, identidade "
+                "e cadeia ICP-Brasil.",
+                "success"
+            )
+            app.logger.info(
+                "Certificado A1 ativado após validação completa."
+            )
+
+    except Exception:
+        app.logger.exception("Falha ao ativar certificado pendente.")
+        flash(
+            "Não foi possível concluir a ativação. Confira os logs "
+            "e verifique o estado dos arquivos ativos antes de tentar novamente.",
+            "error"
+        )
+
+    finally:
+        for temporario in temporarios:
+            try:
+                if os.path.exists(temporario):
+                    os.unlink(temporario)
+            except OSError:
+                app.logger.exception(
+                    "Não foi possível remover arquivo temporário."
+                )
+
+    return redirect(url_for('index'))
+
+ASSINADOS_DIR = '/assinados'
+
+@app.route('/assinados')
+def listar_assinados():
+    if not session.get('authenticated'):
+        return redirect(url_for('login'))
+
+    termo = request.args.get('q', '').strip().casefold()
+    arquivos = []
+
+    try:
+        for nome in os.listdir(ASSINADOS_DIR):
+            caminho = os.path.join(ASSINADOS_DIR, nome)
+
+            if not nome.lower().endswith('.pdf') or not os.path.isfile(caminho):
+                continue
+
+            if termo and termo not in nome.casefold():
+                continue
+
+            stat = os.stat(caminho)
+            arquivos.append({
+                'nome': nome,
+                'tamanho': stat.st_size,
+                'modificado': datetime.fromtimestamp(
+                    stat.st_mtime, timezone.utc
+                ).astimezone(
+                    __import__('zoneinfo').ZoneInfo('America/Sao_Paulo')
+                ).strftime('%d/%m/%Y %H:%M')
+            })
+
+        arquivos.sort(key=lambda item: item['modificado'], reverse=True)
+        erro_assinados = None
+    except OSError:
+        arquivos = []
+        erro_assinados = 'Não foi possível acessar a pasta de documentos assinados.'
+
+    return render_template(
+        'dashboard.html',
+        cert=get_current_cert_info(),
+        arquivos_assinados=arquivos,
+        termo_busca=termo,
+        erro_assinados=erro_assinados
+    )
+
+@app.route('/assinados/download/<path:nome>')
+def baixar_assinado(nome):
+    from flask import abort, send_from_directory
+
+    if not session.get('authenticated'):
+        return redirect(url_for('login'))
+
+    # Aceita somente o nome de um PDF, nunca caminhos arbitrários.
+    if (
+        not nome.lower().endswith('.pdf')
+        or os.path.basename(nome) != nome
+        or '/' in nome
+        or chr(92) in nome
+    ):
+        abort(404)
+
+    caminho = os.path.join(ASSINADOS_DIR, nome)
+    if not os.path.isfile(caminho):
+        abort(404)
+
+    return send_from_directory(
+        ASSINADOS_DIR,
+        nome,
+        as_attachment=True,
+        download_name=nome,
+        mimetype='application/pdf'
+    )
+
+if __name__ == '__main__':
+    app.run(host='0.0.0.0', port=8001)

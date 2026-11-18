@@ -1,0 +1,80 @@
+#!/usr/bin/env python3
+import os
+import sys
+import shutil
+import tempfile
+from pyhanko.pdf_utils.incremental_writer import IncrementalPdfFileWriter
+from pyhanko.pdf_utils.reader import PdfFileReader
+from pyhanko.sign import fields, signers
+
+# Variáveis fornecidas pelo Paperless-ngx
+DOCUMENT_ID = os.environ.get("DOCUMENT_ID", "000")
+SOURCE_PATH = os.environ.get("DOCUMENT_ARCHIVE_PATH") or os.environ.get("DOCUMENT_ORIGINAL_PATH")
+
+CERT_PATH = "/usr/src/paperless/certs/certificado.pfx"
+PASS_PATH = "/usr/src/paperless/certs/senha.txt"
+
+def check_existing_signatures(file_path):
+    try:
+        with open(file_path, "rb") as inf:
+            reader = PdfFileReader(inf)
+            sig_fields = list(fields.enumerate_sig_fields(reader))
+            for _, _, sig_obj in sig_fields:
+                if sig_obj is not None:
+                    return True
+    except Exception:
+        pass
+    return False
+
+def sign_pdf(file_path, pfx_path, passphrase):
+    temp_dir = tempfile.mkdtemp()
+    output_path = os.path.join(temp_dir, "signed.pdf")
+    
+    try:
+        # Carrega o certificado A1
+        signer = signers.SimpleSigner.load_pkcs12(
+            pfx_file=pfx_path,
+            passphrase=passphrase.encode("utf-8")
+        )
+        
+        with open(file_path, "rb") as inf:
+            w = IncrementalPdfFileWriter(inf)
+            meta = signers.PdfSignatureMetadata(
+                field_name=f"Assinatura_ICP_{DOCUMENT_ID}",
+                reason="Documento arquivado no GED",
+                location="Servidor GED"
+            )
+            
+            # Aplica e grava a assinatura criptográfica corretamente no output
+            with open(output_path, "wb") as outf:
+                signers.sign_pdf(
+                    w, 
+                    signature_meta=meta, 
+                    signer=signer, 
+                    in_out_file=outf
+                )
+                
+        # Substitui o PDF original pelo PDF assinado
+        shutil.copy2(output_path, file_path)
+    except Exception as e:
+        print(f"[post_consume] Erro fatal na assinatura criptográfica: {e}", flush=True)
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+
+def main():
+    if not SOURCE_PATH or not os.path.exists(SOURCE_PATH):
+        sys.exit(0)
+
+    if check_existing_signatures(SOURCE_PATH):
+        sys.exit(0)
+
+    if not os.path.exists(CERT_PATH) or not os.path.exists(PASS_PATH):
+        sys.exit(0)
+
+    with open(PASS_PATH, "r") as pf:
+        passphrase = pf.read().strip()
+
+    sign_pdf(SOURCE_PATH, CERT_PATH, passphrase)
+
+if __name__ == "__main__":
+    main()

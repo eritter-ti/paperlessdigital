@@ -1,0 +1,280 @@
+#!/usr/bin/env python3
+import os
+import sys
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+
+from pyhanko.pdf_utils.incremental_writer import IncrementalPdfFileWriter
+from pyhanko.pdf_utils.reader import PdfFileReader
+from pyhanko.sign import signers, fields
+from pyhanko.sign.validation import validate_pdf_signature
+from pyhanko_certvalidator.context import ValidationContext
+from asn1crypto import x509
+
+DOCUMENT_ID = os.environ.get("DOCUMENT_ID", "")
+CERT_PATH = "/usr/src/paperless/certs/certificado.pfx"
+PASS_PATH = "/usr/src/paperless/certs/senha.txt"
+OUTPUT_DIR = Path("/usr/src/paperless/assinados")
+CONSUME_DIR = Path("/usr/src/paperless/consume")
+MANAGE_PY = "/usr/src/paperless/src/manage.py"
+
+STATUS_TAGS = [
+    "Assinado digitalmente",
+    "Já assinado",
+    "Protegido",
+    "Erro na assinatura",
+]
+
+def apply_tag(tag_name):
+    env = os.environ.copy()
+    env["SIGNING_DOCUMENT_ID"] = DOCUMENT_ID
+    env["SIGNING_TAG_NAME"] = tag_name
+
+    code = """
+import os
+from documents.models import Document, Tag
+
+doc_id = int(os.environ["SIGNING_DOCUMENT_ID"])
+tag_name = os.environ["SIGNING_TAG_NAME"]
+
+doc = Document._base_manager.get(pk=doc_id)
+
+old_tags = Tag.objects.filter(name__in=[
+    "Assinado digitalmente", "Já assinado", "Erro na assinatura"
+])
+doc.tags.remove(*old_tags)
+
+tag, _ = Tag.objects.get_or_create(name=tag_name)
+doc.tags.add(tag)
+print(f"[ASSINATURA] Documento {doc_id}: tag '{tag_name}' aplicada.")
+"""
+    result = subprocess.run([sys.executable, "-B", MANAGE_PY, "shell", "-c", code], env=env, text=True, capture_output=True)
+    if result.stdout:
+        print(result.stdout.strip(), flush=True)
+
+def get_original_filename():
+    env = os.environ.copy()
+    env["SIGNING_DOCUMENT_ID"] = DOCUMENT_ID
+    code = """
+import os
+from documents.models import Document
+doc = Document._base_manager.get(pk=int(os.environ["SIGNING_DOCUMENT_ID"]))
+print(doc.original_filename or "")
+"""
+    result = subprocess.run([sys.executable, "-B", MANAGE_PY, "shell", "-c", code], env=env, text=True, capture_output=True)
+    if result.returncode == 0:
+        out = result.stdout.strip().splitlines()
+        if out and out[-1]:
+            return Path(out[-1].replace("\\", "/")).name
+    return f"documento_{DOCUMENT_ID}.pdf"
+
+def get_document_tags():
+    """Extrai as tags do documento (excluindo as de status) para mapear as pastas."""
+    env = os.environ.copy()
+    env["SIGNING_DOCUMENT_ID"] = DOCUMENT_ID
+    code = """
+import os
+from documents.models import Document
+doc = Document._base_manager.get(pk=int(os.environ["SIGNING_DOCUMENT_ID"]))
+ignore = {"Assinado digitalmente", "Já assinado", "Protegido", "Erro na assinatura", "Formato Inválido", "Sem Certificado"}
+tags = [t.name for t in doc.tags.all() if t.name not in ignore]
+print("|||".join(tags))
+"""
+    result = subprocess.run([sys.executable, "-B", MANAGE_PY, "shell", "-c", code], env=env, text=True, capture_output=True)
+    if result.returncode == 0:
+        out = result.stdout.strip().splitlines()
+        if out and out[-1]:
+            return set(out[-1].split("|||"))
+    return set()
+
+def resolve_relative_dir():
+    """Reconstrói a estrutura de pastas originais cruzando as tags do documento com os diretórios físicos."""
+    tags = get_document_tags()
+    if not tags: 
+        return Path(".")
+    
+    best_match = Path(".")
+    best_match_len = 0
+    
+    def search_dir(base_dir):
+        nonlocal best_match, best_match_len
+        if not base_dir.exists(): return
+        for root, dirs, files in os.walk(base_dir):
+            rel = Path(root).relative_to(base_dir)
+            if rel == Path("."): continue
+            parts = set(rel.parts)
+            # Se a estrutura de pastas encontrada for um subconjunto das tags, é a pasta certa
+            if parts.issubset(tags):
+                if len(parts) > best_match_len:
+                    best_match = rel
+                    best_match_len = len(parts)
+
+    search_dir(CONSUME_DIR)
+    if best_match_len == len(tags):
+        return best_match
+        
+    search_dir(OUTPUT_DIR) # Fallback para caso a pasta já tenha sido limpa noutro processamento
+    return best_match
+
+def resolve_source_path():
+    archive = os.environ.get("DOCUMENT_ARCHIVE_PATH", "")
+    source = os.environ.get("DOCUMENT_SOURCE_PATH", "")
+
+    if archive.strip().lower() not in ("", "none", "null"):
+        if os.path.isfile(archive) and archive.lower().endswith(".pdf"):
+            return archive
+
+    if source.strip().lower() not in ("", "none", "null"):
+        if os.path.isfile(source) and source.lower().endswith(".pdf"):
+            return source
+
+    raise ValueError("O documento não é um PDF válido.")
+
+def check_existing_signatures(file_path):
+    with open(file_path, "rb") as inf:
+        reader = PdfFileReader(inf)
+        return any(sig_obj is not None for _, _, sig_obj in fields.enumerate_sig_fields(reader))
+
+def sign_pdf(file_path, passphrase, output_path):
+    signer = signers.SimpleSigner.load_pkcs12(
+        pfx_file=CERT_PATH,
+        passphrase=passphrase.encode("utf-8"),
+        ca_chain_files=[
+            "/usr/src/paperless/certs/ca/AC_Certisign_RFB_G5.crt",
+            "/usr/src/paperless/certs/ca/AC_SAFEWEB_RFB_v5.crt",
+            "/usr/src/paperless/certs/ca/AC_Secretaria_RFB_v4.crt",
+        ],
+    )
+    if signer is None:
+        raise RuntimeError("Não foi possível carregar o certificado PFX.")
+
+    metadata = signers.PdfSignatureMetadata(
+        field_name=f"Assinatura_ICP_{DOCUMENT_ID}",
+        reason="Documento arquivado no GED",
+        location="Servidor GED",
+    )
+
+    def _try_sign(input_pdf):
+        with open(input_pdf, "rb") as inf:
+            writer = IncrementalPdfFileWriter(inf)
+            with open(output_path, "wb") as outf:
+                signers.sign_pdf(writer, signature_meta=metadata, signer=signer, output=outf)
+
+    try:
+        _try_sign(file_path)
+    except Exception as e:
+        if "hybrid" in str(e).lower() or "xref" in str(e).lower():
+            print(f"[ASSINATURA] Formato híbrido detetado no documento {DOCUMENT_ID}. Normalizando estrutura...", flush=True)
+            fixed_path = file_path + ".fixed.pdf"
+            subprocess.run(["qpdf", "--linearize=n", "--object-streams=disable", file_path, fixed_path], check=True)
+            _try_sign(fixed_path)
+            os.remove(fixed_path)
+        else:
+            raise
+
+def cleanup_consume_dir(relative_dir):
+    if str(relative_dir) in (".", "/", ""):
+        return
+    try:
+        target_dir = (CONSUME_DIR / relative_dir).resolve()
+        if not target_dir.is_relative_to(CONSUME_DIR):
+            return
+        current = target_dir
+        while current != CONSUME_DIR:
+            if current.exists() and current.is_dir():
+                if not any(current.iterdir()):
+                    current.rmdir()
+                    print(f"[ASSINATURA] Pasta de entrada vazia removida: {current}", flush=True)
+                    current = current.parent
+                else:
+                    break 
+            else:
+                current = current.parent
+    except Exception as e:
+        pass
+
+def main():
+    if not DOCUMENT_ID.isdigit():
+        raise RuntimeError("DOCUMENT_ID ausente ou inválido.")
+
+    published = False
+    try:
+        source_path = resolve_source_path()
+        original_name = get_original_filename()
+        stem = Path(original_name).stem
+        if not stem or stem in (".", ".."):
+            stem = f"documento_{DOCUMENT_ID}"
+
+        # Resolve e cria a subpasta de saída exata
+        relative_dir = resolve_relative_dir()
+        target_output_dir = OUTPUT_DIR / relative_dir
+        output_path = target_output_dir / f"{stem}_ass.pdf"
+
+        if check_existing_signatures(source_path):
+            target_output_dir.mkdir(parents=True, exist_ok=True)
+            if not output_path.exists():
+                shutil.copy2(source_path, output_path)
+            print(f"[ASSINATURA] PDF original já assinado copiado para: {output_path}", flush=True)
+            apply_tag("Já assinado")
+            cleanup_consume_dir(relative_dir)
+            return
+
+        target_output_dir.mkdir(parents=True, exist_ok=True)
+        if output_path.exists():
+            raise FileExistsError(f"A saída já existe: {output_path}")
+
+        with open(PASS_PATH, "r", encoding="utf-8") as pf:
+            passphrase = pf.read().strip()
+
+        fd, temp_path = tempfile.mkstemp(prefix=f".{stem}_", suffix=".pdf", dir=str(target_output_dir))
+        os.close(fd)
+
+        try:
+            sign_pdf(source_path, passphrase, temp_path)
+
+            root_der = subprocess.check_output([
+                "openssl", "x509", "-in", "/usr/src/paperless/certs/ca/ICP-Brasilv5.crt", "-outform", "DER"
+            ])
+            root_cert = x509.Certificate.load(root_der)
+
+            validation_context = ValidationContext(trust_roots=[root_cert], allow_fetching=False, revocation_mode="soft-fail")
+
+            with open(temp_path, "rb") as signed_file:
+                signed_reader = PdfFileReader(signed_file)
+                signatures = list(signed_reader.embedded_signatures)
+                if not signatures:
+                    raise RuntimeError("O PDF gerado não contém assinatura detectável.")
+
+                statuses = [validate_pdf_signature(sig, signer_validation_context=validation_context) for sig in signatures]
+
+                if not all(s.intact and s.valid and s.trusted for s in statuses):
+                    details = "\n".join(s.pretty_print_details() for s in statuses)
+                    raise RuntimeError("A assinatura não passou na validação local:\n" + details)
+
+            os.link(temp_path, output_path)
+            published = True
+        finally:
+            if os.path.exists(temp_path):
+                os.remove(temp_path)
+
+        print(f"[ASSINATURA] PDF assinado e validado: {output_path}", flush=True)
+        apply_tag("Assinado digitalmente")
+        cleanup_consume_dir(relative_dir)
+
+    except FileExistsError as exc:
+        print(f"[ASSINATURA] Operação não realizada: {exc}", flush=True)
+        raise
+    except Exception as exc:
+        from pyhanko.pdf_utils.crypt.api import PdfKeyNotAvailableError
+        if isinstance(exc, PdfKeyNotAvailableError):
+            print(f"[ASSINATURA] Documento protegido.", flush=True)
+            apply_tag("Protegido")
+            return
+        if not published:
+            apply_tag("Erro na assinatura")
+        raise
+
+if __name__ == "__main__":
+    main()

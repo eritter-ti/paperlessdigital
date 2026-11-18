@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8">
+  <title>Login - Gestão de Certificado ICP-Brasil</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #f0f2f5; display: flex; justify-content: center; align-items: center; min-height: 100vh; margin: 0; }
+    .card { background: #fff; padding: 32px; border-radius: 8px; box-shadow: 0 4px 12px rgba(0,0,0,0.1); width: 100%; max-width: 380px; }
+    h2 { color: #2F4155; margin-top: 0; text-align: center; }
+    .btn { background: #3F9B6E; color: #fff; border: none; padding: 12px; width: 100%; border-radius: 6px; font-weight: bold; cursor: pointer; font-size: 15px; margin-top: 10px; }
+    .btn:hover { background: #337e58; }
+    input { width: 100%; padding: 10px; margin: 8px 0; border: 1px solid #ccc; border-radius: 6px; box-sizing: border-box; }
+    .flash { color: #d9534f; margin-bottom: 12px; font-size: 14px; text-align: center; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h2>Acesso Seguro</h2>
+    {% for msg in get_flashed_messages() %}
+      <div class="flash">{{ msg }}</div>
+    {% endfor %}
+    <form method="POST">
+      <label style="font-size: 13px; color: #2F4155; font-weight: bold;">Senha Mestre:</label>
+      <input type="password" name="password" required>
+      <label style="font-size: 13px; color: #2F4155; font-weight: bold;">Token MFA (6 dígitos):</label>
+      <input type="text" name="otp" inputmode="numeric" autocomplete="one-time-code" required>
+      <button type="submit" class="btn">Entrar</button>
+    </form>
+  </div>
+</body>
+</html>
