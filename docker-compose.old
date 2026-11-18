@@ -1,0 +1,105 @@
+services:
+  webserver:
+    image: ghcr.io/paperless-ngx/paperless-ngx:latest
+    restart: unless-stopped
+    depends_on:
+      - db
+      - broker
+    environment:
+      - PAPERLESS_REDIS=redis://broker:6379
+      - PAPERLESS_DBHOST=db
+    env_file:
+      - .env
+    #user: "1000:1000"
+    ports:
+      - "8000:8000"
+    volumes:
+      # --- DISCO 1 (56GB - Sistema, Banco, Índices e Certificados) ---
+      - /opt/paperless/data:/usr/src/paperless/data
+      - /opt/paperless/certs:/usr/src/paperless/certs:ro
+      - /opt/paperless/scripts:/usr/src/paperless/scripts:ro
+      - /opt/paperless/custom-cont-init.d:/custom-cont-init.d:ro
+
+      # --- DISCO 2 (1TB XFS - Massa de Dados / Massa Bruta) ---
+      - /srv/paperless/media:/usr/src/paperless/media
+      - /srv/paperless/consume:/usr/src/paperless/consume
+      - /srv/paperless/export:/usr/src/paperless/export
+      - /srv/paperless/scratch:/tmp/paperless
+      - /srv/paperless/assinados:/usr/src/paperless/assinados
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  db:
+    image: postgres:15-alpine
+    restart: unless-stopped
+    #user: "1000:1000"
+    volumes:
+      # Banco de dados postgres no Disco 1 (melhor IOPS de índices)
+      - /opt/paperless/pgdata:/var/lib/postgresql/data
+    environment:
+      POSTGRES_DB: paperless
+      POSTGRES_USER: paperless
+      POSTGRES_PASSWORD: paperless_db_password
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  broker:
+    image: redis:7-alpine
+    restart: unless-stopped
+    volumes:
+      - /opt/paperless/redisdata:/data
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  gotenberg:
+    image: gotenberg/gotenberg:8.7.0
+    restart: unless-stopped
+    command:
+      - "gotenberg"
+      - "--api-port=3000"
+      - "--chromium-disable-javascript=true"
+      - "--chromium-allow-list=file:///tmp/.*"
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  tika:
+    image: apache/tika:2.9.1.0
+    restart: unless-stopped
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  cert-manager:
+    build:
+      context: ./cert-manager
+    restart: unless-stopped
+    environment:
+      #EXPECTED_CERT_CNPJ: "60391062000101"
+      EXPECTED_CERT_TYPE: "CPF"
+      EXPECTED_CERT_CPF: "02268592073"
+    command: gunicorn --bind 0.0.0.0:8001 --workers 1 --access-logfile - app:app
+    ports:
+      - "8001:8001"
+    volumes:
+      - /opt/paperless/certs:/certs
+      - /opt/paperless/cert-manager/data:/data
+      - /srv/paperless/assinados:/assinados:ro
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
