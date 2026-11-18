@@ -8,7 +8,7 @@ venv/
 
 # Certificados, Chaves e Senhas (Altamente Sensível)
 certs/
-*.crt
+#*.crt
 *.pfx
 *.p12
 
